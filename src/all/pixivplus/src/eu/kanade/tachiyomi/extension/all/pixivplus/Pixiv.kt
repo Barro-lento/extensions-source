@@ -13,6 +13,7 @@ import keiyoushi.source.model.SManga
 import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.parseAs
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -55,7 +56,7 @@ abstract class Pixiv : KeiSource() {
 
     private class UserFavFilter : Filter.Text("Favoritos de usuario (ID o nombre)")
 
-    override fun getFilterList(): FilterList = FilterList(
+    override fun getFilterList(data: JsonElement?): FilterList = FilterList(
         OrderFilter(),
         RatingFilter(),
         TypeFilter(),
