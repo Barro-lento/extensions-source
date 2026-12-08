@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.extension.all.pixivplus
 
+import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import keiyoushi.annotation.Source
 import keiyoushi.network.Fetch
@@ -37,48 +38,74 @@ abstract class Pixiv : KeiSource() {
         thumbnailUrl = thumb
     }
 
-    // ---------- Populares: ranking diario ----------
-    override suspend fun getPopularMangaList(page: Int): MangasPage {
-        val root = client.get(
-            "$baseUrl/ranking.php?mode=daily&content=illust&p=$page&format=json",
-            Fetch.XHR,
-        ).parseAs<JsonObject>()
+    // ---------- Filtros ----------
+    private class OrderFilter : Filter.Select<String>("Orden", arrayOf("Más nuevas", "Más antiguas"))
 
-        val mangas = root["contents"]?.jsonArray.orEmpty().mapNotNull { el ->
-            val o = el.jsonObject
-            val id = o["illust_id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            buildManga(
-                id,
-                o["title"]?.jsonPrimitive?.contentOrNull,
-                o["user_name"]?.jsonPrimitive?.contentOrNull,
-                o["url"]?.jsonPrimitive?.contentOrNull,
-            )
-        }
+    private class RatingFilter : Filter.Select<String>(
+        "Contenido",
+        arrayOf("Todo", "Apto para todo público", "Solo R-18"),
+    )
 
-        // "next" es un número si hay más páginas y false si no
-        val next = root["next"]?.jsonPrimitive
-        val hasNext = next != null && !next.isString && next.content != "false"
-        return MangasPage(mangas, hasNext)
-    }
+    private class TypeFilter : Filter.Select<String>("Tipo", arrayOf("Todo", "Ilustraciones", "Manga"))
+
+    private class TargetFilter : Filter.Select<String>(
+        "Buscar en",
+        arrayOf("Etiquetas (parcial)", "Etiquetas (exacto)", "Título y descripción"),
+    )
+
+    private class UserFavFilter : Filter.Text("Favoritos de usuario (ID o nombre)")
+
+    override fun getFilterList(): FilterList = FilterList(
+        OrderFilter(),
+        RatingFilter(),
+        TypeFilter(),
+        TargetFilter(),
+        Filter.Separator(),
+        Filter.Header("Si rellenas el usuario, se muestran sus favoritos"),
+        UserFavFilter(),
+    )
+
+    // ---------- Populares: obras con la etiqueta 1000users入り ----------
+    override suspend fun getPopularMangaList(page: Int): MangasPage = searchArtworks("1000users入り", page, FilterList())
 
     // ---------- Últimos: búsqueda por fecha ----------
-    override suspend fun getLatestMangaList(page: Int): MangasPage = searchArtworks("漫画", page)
+    override suspend fun getLatestMangaList(page: Int): MangasPage = searchArtworks("漫画", page, FilterList())
 
     // ---------- Búsqueda ----------
-    // "fav:NOMBRE" o "fav:ID" muestra los favoritos de ese usuario.
-    // Cualquier otro texto busca por etiqueta.
+    // Con el filtro de usuario (o "fav:NOMBRE" / "fav:ID" en el buscador) se muestran sus favoritos.
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        val favFilter = filters.filterIsInstance<UserFavFilter>().firstOrNull()?.state?.trim().orEmpty()
+        if (favFilter.isNotEmpty()) {
+            return bookmarks(favFilter, page)
+        }
         if (query.startsWith("fav:", ignoreCase = true)) {
             return bookmarks(query.substring(4).trim(), page)
         }
-        return searchArtworks(query, page)
+        return searchArtworks(query.ifBlank { "漫画" }, page, filters)
     }
 
-    private suspend fun searchArtworks(query: String, page: Int): MangasPage {
+    private suspend fun searchArtworks(query: String, page: Int, filters: FilterList): MangasPage {
+        val order = if (filters.filterIsInstance<OrderFilter>().firstOrNull()?.state == 1) "date" else "date_d"
+        val mode = when (filters.filterIsInstance<RatingFilter>().firstOrNull()?.state) {
+            1 -> "safe"
+            2 -> "r18"
+            else -> "all"
+        }
+        val type = when (filters.filterIsInstance<TypeFilter>().firstOrNull()?.state) {
+            1 -> "illust_and_ugoira"
+            2 -> "manga"
+            else -> "all"
+        }
+        val target = when (filters.filterIsInstance<TargetFilter>().firstOrNull()?.state) {
+            1 -> "s_tag_full"
+            2 -> "s_tc"
+            else -> "s_tag"
+        }
+
         val word = enc(query)
         val body = client.get(
-            "$baseUrl/ajax/search/artworks/$word?word=$word&order=date_d&mode=all" +
-                "&p=$page&s_mode=s_tag&type=all",
+            "$baseUrl/ajax/search/artworks/$word?word=$word&order=$order&mode=$mode" +
+                "&p=$page&s_mode=$target&type=$type",
             Fetch.XHR,
         ).parseAs<JsonObject>()["body"]!!.jsonObject
 
@@ -148,7 +175,6 @@ abstract class Pixiv : KeiSource() {
                 .mapNotNull { it.jsonObject["tag"]?.jsonPrimitive?.contentOrNull }
                 .joinToString()
             thumbnailUrl = body["urls"]?.jsonObject?.get("regular")?.jsonPrimitive?.contentOrNull
-            
         }
 
         val date = body["uploadDate"]?.jsonPrimitive?.contentOrNull
@@ -175,4 +201,3 @@ abstract class Pixiv : KeiSource() {
         private val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.ROOT)
     }
 }
- 
