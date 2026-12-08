@@ -10,8 +10,8 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
-      - run: ./gradlew :src:all:pixiv:assembleDebug
+      - run: ./gradlew :src:all:pixivplus:assembleDebug
       - uses: actions/upload-artifact@v4
         with:
           name: pixiv-apk
-          path: src/all/pixiv/build/outputs/apk/debug/*.apk
+          path: src/all/pixivplus/build/outputs/apk/debug/*.apk
