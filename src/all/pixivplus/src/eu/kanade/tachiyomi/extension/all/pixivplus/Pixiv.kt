@@ -148,7 +148,7 @@ abstract class Pixiv : KeiSource() {
                 .mapNotNull { it.jsonObject["tag"]?.jsonPrimitive?.contentOrNull }
                 .joinToString()
             thumbnailUrl = body["urls"]?.jsonObject?.get("regular")?.jsonPrimitive?.contentOrNull
-            status = SManga.COMPLETED
+            
         }
 
         val date = body["uploadDate"]?.jsonPrimitive?.contentOrNull
