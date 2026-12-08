@@ -1,539 +1,244 @@
 package eu.kanade.tachiyomi.extension.all.pixiv
 
+import android.app.Application
 import android.content.SharedPreferences
-import androidx.preference.ListPreference
+import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceScreen
+import androidx.preference.SwitchPreferenceCompat
+import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import keiyoushi.annotation.Source
-import keiyoushi.network.Fetch
-import keiyoushi.network.get
-import keiyoushi.source.KeiSource
-import keiyoushi.source.model.MangasPage
-import keiyoushi.source.model.Page
-import keiyoushi.source.model.SChapter
-import keiyoushi.source.model.SManga
-import keiyoushi.source.model.SMangaUpdate
-import keiyoushi.utils.asJsoup
-import keiyoushi.utils.getPreferencesLazy
-import keiyoushi.utils.parseAs
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import kotlinx.serialization.json.JsonElement
+import eu.kanade.tachiyomi.source.model.MangasPage
+import eu.kanade.tachiyomi.source.model.Page
+import eu.kanade.tachiyomi.source.model.SChapter
+import eu.kanade.tachiyomi.source.model.SManga
+import eu.kanade.tachiyomi.source.online.HttpSource
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Headers
-import okhttp3.HttpUrl
-import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
+import uy.kohesive.injekt.injectLazy
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Locale
 
-@Source
-abstract class Pixiv :
-    KeiSource(),
-    ConfigurableSource {
+class Pixiv : HttpSource(), ConfigurableSource {
 
-    private val preferences: SharedPreferences by getPreferencesLazy()
+    override val name = "Pixiv"
+    override val baseUrl = "https://www.pixiv.net"
+    override val lang = "all"
+    override val supportsLatest = true
 
-    private fun apiUrl(href: String): HttpUrl.Builder = baseUrl.toHttpUrl().newBuilder(href)!!
-        .addEncodedQueryParameter("lang", lang)
+    private val json: Json by injectLazy()
 
-    private val apiHeaders: Headers
-        get() = headers.newBuilder()
-            .add("Accept", "application/json")
-            .build()
-
-    class PixivApiException(message: String? = null) : Exception(message, null)
-
-    /**
-     * Sends the previously constructed API call to the Pixiv API.
-     * If the server reports an error, A [PixivApiException] will be
-     * returned as a [Result.failure].
-     */
-    private suspend inline fun <reified T> HttpUrl.Builder.executeApi(): Result<T> {
-        val resp = client.get(build(), apiHeaders, Fetch.XHR, ensureSuccess = false).parseAs<PixivApiResponse>()
-        if (resp.error) {
-            return Result.failure(PixivApiException(resp.message))
-        }
-        return Result.success(resp.body!!.parseAs<T>())
+    private val preferences: SharedPreferences by lazy {
+        Injekt.get<Application>().getSharedPreferences("source_$id", 0x0000)
     }
 
-    private var popularMangaNextPage = 1
-    private lateinit var popularMangaBuffer: PagedBuffer<SManga>
+    private val session: String get() = preferences.getString(PREF_SESSION, "").orEmpty().trim()
+    private val r18Ranking: Boolean get() = preferences.getBoolean(PREF_R18_RANKING, false)
 
-    override suspend fun getPopularMangaList(page: Int): MangasPage {
-        if (page == 1) {
-            val seen = mutableSetOf<String>()
-            popularMangaBuffer = PagedBuffer { p ->
-                val entries = apiUrl("/touch/ajax/ranking/illust?mode=daily&type=manga")
-                    .setEncodedQueryParameter("page", p.toString())
-                    .executeApi<PixivRankings>().getOrThrow().ranking!!
-                if (entries.isEmpty()) return@PagedBuffer null
-
-                val detailsCall = apiUrl("/touch/ajax/illust/details/many")
-                entries.forEach { detailsCall.addEncodedQueryParameter("illust_ids[]", it.illustId!!) }
-
-                detailsCall.executeApi<PixivIllustsDetails>().getOrThrow().illust_details!!.toSManga(seen)
+    // La cookie de sesión solo se envía a pixiv.net, nunca a las imágenes
+    override val client: OkHttpClient = network.client.newBuilder()
+        .addInterceptor { chain ->
+            val request = chain.request()
+            val builder = request.newBuilder()
+            if (session.isNotEmpty() && request.url.host.endsWith("pixiv.net")) {
+                builder.header("Cookie", "PHPSESSID=$session")
             }
-
-            popularMangaNextPage = 2
-        } else {
-            require(page == popularMangaNextPage++)
+            chain.proceed(builder.build())
         }
+        .build()
 
-        val mangas = popularMangaBuffer.take(50)
-        return MangasPage(mangas, hasNextPage = mangas.isNotEmpty())
+    // Las imágenes de i.pximg.net exigen este Referer
+    override fun headersBuilder(): Headers.Builder = super.headersBuilder()
+        .add("Referer", "$baseUrl/")
+
+    private fun Response.asJson(): JsonObject =
+        json.parseToJsonElement(body.string()).jsonObject
+
+    private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+
+    // ---------- Populares: ranking diario (normal o R-18 según ajuste) ----------
+    override fun popularMangaRequest(page: Int): Request {
+        val mode = if (r18Ranking) "daily_r18" else "daily"
+        return GET("$baseUrl/ranking.php?mode=$mode&content=illust&p=$page&format=json", headers)
     }
 
-    private var searchNextPage = 1
-    private var searchHash: Int? = null
-    private lateinit var searchBuffer: PagedBuffer<PixivIllust>
-    private lateinit var searchPredicates: List<(PixivIllust) -> Boolean>
-
-    private var userSearchNextPage = 1
-    private var userSearchHash: Int? = null
-    private lateinit var userSearchBuffer: PagedBuffer<SManga>
-
-    override suspend fun getMangaByUrl(url: HttpUrl): SManga? = PixivTarget.fromUri(url)?.let { getTargetManga(it) }
-
-    // Deeplink selection of specific IDs: simply fetch the single object
-    private suspend fun getTargetManga(target: PixivTarget): SManga? = when (target) {
-        is PixivTarget.Illustration -> getIllustCached(target.illustId)?.toSManga()
-
-        is PixivTarget.Series -> {
-            // TODO: caching!
-            apiUrl("/touch/ajax/illust/series/${target.seriesId}")
-                .executeApi<PixivSeriesDetails>().getOrNull()?.series?.toSManga()
-        }
-
-        is PixivTarget.User -> {
-            val user = getUserCached(target.userId)
+    override fun popularMangaParse(response: Response): MangasPage {
+        val root = response.asJson()
+        val mangas = root["contents"]?.jsonArray.orEmpty().mapNotNull { el ->
+            val o = el.jsonObject
+            val id = o["illust_id"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
             SManga.create().apply {
-                url = "/users/${target.userId}"
-                title = user?.name ?: "User ${target.userId}"
-                thumbnailUrl = user?.imageBig
+                url = id
+                title = o["title"]?.jsonPrimitive?.contentOrNull ?: id
+                author = o["user_name"]?.jsonPrimitive?.contentOrNull
+                thumbnail_url = o["url"]?.jsonPrimitive?.contentOrNull
             }
+        }
+        // "next" es un número si hay más páginas y false si no
+        val hasNext = root["next"]?.jsonPrimitive?.let { !it.isString && it.content != "false" } ?: false
+        return MangasPage(mangas, hasNext)
+    }
+
+    // ---------- Últimos ----------
+    override fun latestUpdatesRequest(page: Int): Request =
+        searchMangaRequest(page, "漫画", FilterList())
+
+    override fun latestUpdatesParse(response: Response): MangasPage =
+        searchMangaParse(response)
+
+    // ---------- Búsqueda ----------
+    // "fav:NOMBRE" o "fav:ID" muestra los favoritos de ese usuario.
+    // Cualquier otro texto busca por etiqueta (modo "all").
+    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
+        if (query.startsWith("fav:", ignoreCase = true)) {
+            val who = query.substring(4).trim()
+            val userId = resolveUserId(who)
+            val offset = (page - 1) * BOOKMARK_PAGE
+            return GET(
+                "$baseUrl/ajax/user/$userId/illusts/bookmarks" +
+                    "?tag=&offset=$offset&limit=$BOOKMARK_PAGE&rest=show",
+                headers,
+            )
+        }
+        val word = enc(query)
+        return GET(
+            "$baseUrl/ajax/search/artworks/$word?word=$word&order=date_d&mode=all" +
+                "&p=$page&s_mode=s_tag&type=all",
+            headers,
+        )
+    }
+
+    // Si es un número, se usa como ID. Si es un nombre, se busca el usuario (mejor esfuerzo).
+    private fun resolveUserId(who: String): String {
+        if (who.isNotEmpty() && who.all { it.isDigit() }) return who
+        val w = enc(who)
+        val req = GET("$baseUrl/ajax/search/users/$w?word=$w&p=1", headers)
+        return client.newCall(req).execute().use { res ->
+            res.asJson()["body"]?.jsonObject?.get("users")?.jsonArray
+                ?.firstOrNull()?.jsonObject?.get("userId")?.jsonPrimitive?.contentOrNull
+                ?: throw Exception("No se encontró el usuario \"$who\". Prueba con su ID numérico.")
         }
     }
 
-    override suspend fun getSearchMangaList(
-        page: Int,
-        query: String,
-        filters: FilterList,
-    ): MangasPage {
-        PixivTarget.fromSearchQuery(query)?.let { target ->
-            return MangasPage(listOfNotNull(getTargetManga(target)), hasNextPage = false)
-        }
+    override fun searchMangaParse(response: Response): MangasPage {
+        val isBookmarks = response.request.url.encodedPath.contains("/bookmarks")
+        val body = response.asJson()["body"]!!.jsonObject
 
-        val filters = filters.list as PixivFilters
-
-        if (filters.users.isNotBlank()) {
-            val hash = filters.users.hashCode()
-            if (hash != userSearchHash || page == 1) {
-                userSearchHash = hash
-                userSearchBuffer = makeUserSearchBuffer(nick = filters.users)
-                userSearchNextPage = 2
-            } else {
-                require(page == userSearchNextPage++)
-            }
-
-            val mangas = userSearchBuffer.take(TARGET_RESULTS)
-            return MangasPage(mangas, hasNextPage = mangas.isNotEmpty())
-        }
-
-        val hash = Pair(query, filters.toList()).hashCode()
-
-        if (hash != searchHash || page == 1) {
-            searchHash = hash
-
-            // clear predicates
-            searchPredicates = emptyList()
-
-            if (query.isNotBlank()) {
-                searchBuffer = makeIllustSearchBuffer(
-                    word = query,
-                    order = filters.order,
-                    mode = filters.rating,
-                    sMode = "s_tc",
-                    type = filters.type,
-                    dateBefore = filters.dateBefore.ifBlank { null },
-                    dateAfter = filters.dateAfter.ifBlank { null },
-                )
-
-                searchPredicates = buildList {
-                    filters.makeTagsPredicate()?.let(::add)
-                    filters.makeUsersPredicate()?.let(::add)
-                }
-            } else {
-                searchBuffer = makeIllustSearchBuffer(
-                    word = filters.tags.ifBlank { "漫画" },
-                    order = filters.order,
-                    mode = filters.rating,
-                    sMode = filters.searchMode,
-                    type = filters.type,
-                    dateBefore = filters.dateBefore.ifBlank { null },
-                    dateAfter = filters.dateAfter.ifBlank { null },
-                )
-            }
-
-            searchNextPage = 2
+        val items = if (isBookmarks) {
+            body["works"]?.jsonArray.orEmpty()
         } else {
-            require(page == searchNextPage++)
+            body["illustManga"]!!.jsonObject["data"]?.jsonArray.orEmpty()
         }
 
-        val filteredIllusts = if (searchPredicates.isEmpty()) {
-            searchBuffer.take(TARGET_RESULTS)
+        val mangas = items.mapNotNull { el ->
+            val o = el.jsonObject
+            val id = o["id"]?.jsonPrimitive?.contentOrNull
+            // Las obras borradas u ocultas vienen con id "0" o vacío
+            if (id == null || id == "0") return@mapNotNull null
+            SManga.create().apply {
+                url = id
+                title = o["title"]?.jsonPrimitive?.contentOrNull ?: id
+                author = o["userName"]?.jsonPrimitive?.contentOrNull
+                thumbnail_url = o["url"]?.jsonPrimitive?.contentOrNull
+            }
+        }
+
+        val hasNext = if (isBookmarks) {
+            val total = body["total"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
+            val offset = response.request.url.queryParameter("offset")?.toIntOrNull() ?: 0
+            offset + BOOKMARK_PAGE < total
         } else {
-            // if we have a filter let's be a little smarter about how to get enough results
-            fetchWithAdaptiveWindow(searchBuffer, searchPredicates)
+            items.size >= 60
         }
-
-        val mangas = filteredIllusts.toSManga()
-        return MangasPage(mangas, hasNextPage = mangas.isNotEmpty())
+        return MangasPage(mangas, hasNext)
     }
 
-    // fetch with variable window size - if filter is strong and we're not getting a lot of
-    // results, cast a bigger net.
-    //
-    // this filters post-truncate to avoid the case where a strong filter will cause the search
-    // to spin forever and futilely fetch page after page trying to get enough results to return
-    private suspend fun fetchWithAdaptiveWindow(
-        buffer: PagedBuffer<PixivIllust>,
-        predicates: List<(PixivIllust) -> Boolean>,
-    ): List<PixivIllust> {
-        val sampleIllusts = buffer.take(RESULTS_PER_PAGE)
-        val sampleFiltered = sampleIllusts.filter { illust -> predicates.all { p -> p(illust) } }
+    // ---------- Detalles ----------
+    override fun mangaDetailsRequest(manga: SManga): Request =
+        GET("$baseUrl/ajax/illust/${manga.url}", headers)
 
-        val hitRate = if (sampleIllusts.isNotEmpty()) {
-            sampleFiltered.size.toDouble() / sampleIllusts.size
-        } else {
-            0.0
-        }
-        val estimatedWindow = if (hitRate > 0) {
-            (TARGET_RESULTS / hitRate).toInt().coerceIn(RESULTS_PER_PAGE, MAX_WINDOW_SIZE)
-        } else {
-            MAX_WINDOW_SIZE
-        }
+    override fun getMangaUrl(manga: SManga): String = "$baseUrl/en/artworks/${manga.url}"
 
-        // get estimated rest of unfiltered items needed to hit target results
-        val remainingNeeded = (estimatedWindow - RESULTS_PER_PAGE).coerceAtLeast(0)
-        val additionalIllusts = if (remainingNeeded > 0) {
-            buffer.take(remainingNeeded)
-        } else {
-            emptyList()
-        }
-
-        val allIllusts = sampleIllusts + additionalIllusts
-        return allIllusts.filter { illust -> predicates.all { p -> p(illust) } }
-    }
-
-    private fun makeIllustSearchBuffer(
-        word: String,
-        sMode: String,
-        order: String?,
-        mode: String?,
-        type: String?,
-        dateBefore: String?,
-        dateAfter: String?,
-    ): PagedBuffer<PixivIllust> {
-        val call = apiUrl("/touch/ajax/search/illusts")
-
-        call.addQueryParameter("word", word)
-        call.addEncodedQueryParameter("s_mode", sMode)
-        type?.let { call.addEncodedQueryParameter("type", it) }
-        order?.let { call.addEncodedQueryParameter("order", it) }
-        mode?.let { call.addEncodedQueryParameter("mode", it) }
-        dateBefore?.let { call.addEncodedQueryParameter("ecd", it) }
-        dateAfter?.let { call.addEncodedQueryParameter("scd", it) }
-
-        return PagedBuffer { p ->
-            call.setEncodedQueryParameter("p", p.toString())
-
-            val illusts = call.executeApi<PixivResults>().getOrThrow().illusts!!
-            if (illusts.isEmpty()) return@PagedBuffer null
-
-            illusts.filter { illust -> illust.is_ad_container != 1 && illust.type != "2" }
+    override fun mangaDetailsParse(response: Response): SManga {
+        val body = response.asJson()["body"]!!.jsonObject
+        return SManga.create().apply {
+            title = body["title"]!!.jsonPrimitive.content
+            author = body["userName"]?.jsonPrimitive?.contentOrNull
+            description = body["illustComment"]?.jsonPrimitive?.contentOrNull
+                ?.replace(Regex("<br\\s*/?>"), "\n")
+                ?.replace(Regex("<[^>]+>"), "")
+            genre = body["tags"]?.jsonObject?.get("tags")?.jsonArray.orEmpty()
+                .mapNotNull { it.jsonObject["tag"]?.jsonPrimitive?.contentOrNull }
+                .joinToString()
+            thumbnail_url = body["urls"]?.jsonObject?.get("regular")?.jsonPrimitive?.contentOrNull
+            status = SManga.COMPLETED
         }
     }
 
-    // search by username
-    private fun makeUserSearchBuffer(nick: String): PagedBuffer<SManga> {
-        val searchUsers = baseUrl.toHttpUrl().newBuilder("/search/users")!!
-            .addQueryParameter("s_mode", "s_usr")
-            .addQueryParameter("nick", nick)
-            .addQueryParameter("i", "1")
-            .addQueryParameter("comment", "")
+    // ---------- Capítulos: cada obra es un único capítulo ----------
+    override fun chapterListRequest(manga: SManga): Request = mangaDetailsRequest(manga)
 
-        // have to use desktop User-Agent to get __NEXT_DATA__ (mobile version is SPA without embedded data)
-        val searchHeaders = headers.newBuilder()
-            .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-            .build()
-
-        return PagedBuffer { p ->
-            searchUsers.setEncodedQueryParameter("p", p.toString())
-
-            val doc = client.get(searchUsers.build(), searchHeaders, Fetch.DOCUMENT, ensureSuccess = false).asJsoup()
-            val nextDataScript = doc.selectFirst("script#__NEXT_DATA__")?.data() ?: return@PagedBuffer null
-
-            val pageProps = nextDataScript.parseAs<PixivNextData>().props.pageProps
-            val userIds = pageProps.userIds
-
-            if (userIds.isEmpty()) return@PagedBuffer null
-
-            val users = pageProps.userData?.users
-            userIds.map { userId ->
-                val user = users?.get(userId.toString())
-                SManga.create().apply {
-                    url = "/users/$userId"
-                    title = user?.name ?: "User $userId"
-                    thumbnailUrl = user?.imageBig
-                }
-            }
-        }
-    }
-
-    // lookup directly by user id
-    private suspend fun getUserIdIllusts(id: String, type: String?): List<PixivIllust> {
-        val fetchUserIllusts = apiUrl("/touch/ajax/user/illusts")
-            .apply {
-                type?.let { setEncodedQueryParameter("type", it) }
-                setEncodedQueryParameter("id", id)
-            }
-
-        return buildList {
-            for (p in countUp(start = 1)) {
-                fetchUserIllusts.setEncodedQueryParameter("p", p.toString())
-
-                val illusts = fetchUserIllusts.executeApi<PixivResults>().getOrThrow().illusts!!
-                if (illusts.isEmpty()) break
-
-                addAll(illusts)
-            }
-        }
-    }
-
-    override fun getFilterList(data: JsonElement?) = FilterList(PixivFilters())
-
-    private fun List<PixivIllust>.toSManga(seriesIdsSeen: MutableSet<String> = mutableSetOf()) = mapNotNull { illust ->
-        illust.toSManga().takeIf { seriesIdsSeen.add(it.url) }
-    }
-
-    private fun PixivSeries.toSearchResult() = PixivSearchResultSeries(
-        id = id,
-        title = title,
-        userId = userId,
-        coverImage = coverImage?.let { if (it.isString) it.content else null },
-    )
-    private fun PixivIllust.toSManga(): SManga {
-        if (series == null) {
-            val manga = SManga.create()
-            manga.setUrlWithoutDomain("/artworks/${id!!}")
-            manga.title = title ?: "(null)"
-            manga.thumbnailUrl = url
-            return manga
-        } else {
-            val series = series.copy(userId = series.userId ?: author_details?.user_id)
-            val manga = series.toSManga().apply {
-                thumbnailUrl = thumbnailUrl ?: this@toSManga.url
-            }
-            return manga
-        }
-    }
-    private fun PixivSeries.toSManga() = toSearchResult().toSManga()
-    private fun PixivSearchResultSeries.toSManga(): SManga {
-        val manga = SManga.create()
-        manga.setUrlWithoutDomain("/user/${userId!!}/series/$id")
-        manga.title = title ?: "(null)"
-        manga.thumbnailUrl = coverImage
-        return manga
-    }
-
-    private var latestMangaNextPage = 1
-    private lateinit var latestMangaBuffer: PagedBuffer<SManga>
-
-    override suspend fun getLatestMangaList(page: Int): MangasPage {
-        if (page == 1) {
-            val seen = mutableSetOf<String>()
-            val call = apiUrl("/touch/ajax/latest?type=manga")
-            latestMangaBuffer = PagedBuffer { p ->
-                call.setEncodedQueryParameter("p", p.toString())
-
-                val illusts = call.executeApi<PixivResults>().getOrThrow().illusts!!
-                if (illusts.isEmpty()) return@PagedBuffer null
-
-                illusts.filter { it.is_ad_container != 1 }.toSManga(seen)
-            }
-
-            latestMangaNextPage = 2
-        } else {
-            require(page == latestMangaNextPage++)
-        }
-
-        val mangas = latestMangaBuffer.take(50)
-        return MangasPage(mangas, hasNextPage = mangas.isNotEmpty())
-    }
-
-    private val getIllustCached by lazy {
-        lruCached<String, PixivIllust>(25) { illustId ->
-            apiUrl("/touch/ajax/illust/details?illust_id=$illustId")
-                .executeApi<PixivIllustDetails>().getOrNull()?.illust_details
-        }
-    }
-
-    private val getUserCached by lazy {
-        lruCached<String, PixivUserInfo>(25) { userId ->
-            apiUrl("/ajax/user/$userId?full=1")
-                .executeApi<PixivUserInfo>().getOrNull()
-        }
-    }
-
-    private val getSeriesIllustsCached by lazy {
-        lruCached<String, List<PixivIllust>>(25) { seriesId ->
-            val call = apiUrl("/touch/ajax/illust/series_content/$seriesId")
-            var lastOrder = 0
-
-            buildList {
-                while (true) {
-                    call.setEncodedQueryParameter("last_order", lastOrder.toString())
-
-                    val illusts = call.executeApi<PixivSeriesContents>()
-                        .getOrElse { return@lruCached null }.series_contents!!
-                    if (illusts.isEmpty()) break
-
-                    addAll(illusts)
-                    lastOrder += illusts.size
-                }
-            }
-        }
-    }
-
-    override suspend fun getMangaUpdate(
-        manga: SManga,
-        chapters: List<SChapter>,
-        fetchDetails: Boolean,
-        fetchChapters: Boolean,
-    ): SMangaUpdate {
-        val target = PixivTarget.fromUri(baseUrl + manga.url)
-            ?: return SMangaUpdate(manga, if (fetchChapters) emptyList() else chapters)
-
-        return coroutineScope {
-            val details = async { if (fetchDetails) updateMangaDetails(manga, target) else manga }
-            val chapterList = async { if (fetchChapters) getChapterList(target) else chapters }
-
-            SMangaUpdate(details.await(), chapterList.await())
-        }
-    }
-
-    private suspend fun updateMangaDetails(manga: SManga, target: PixivTarget): SManga {
-        when (target) {
-            is PixivTarget.User -> {
-                val response = getUserCached(target.userId)
-
-                response?.name?.let {
-                    manga.title = it
-                    manga.author = it
-                    manga.artist = it
-                }
-                response?.comment?.let { manga.description = it }
-                response?.imageBig?.let { manga.thumbnailUrl = it }
-            }
-            is PixivTarget.Series -> {
-                val series = apiUrl("/touch/ajax/illust/series/${target.seriesId}")
-                    .executeApi<PixivSeriesDetails>().getOrThrow().series!!
-
-                val illusts = getSeriesIllustsCached(target.seriesId)!!
-
-                series.title?.let { manga.title = it }
-                series.caption?.let { manga.description = it }
-
-                illusts.firstOrNull()?.author_details?.user_name?.let {
-                    manga.artist = it
-                    manga.author = it
-                }
-
-                val tags = illusts.flatMap { it.tags ?: emptyList() }.toSet()
-                if (tags.isNotEmpty()) manga.genre = tags.joinToString()
-
-                val coverImage = series.coverImage?.let { if (it.isString) it.content else null }
-                (coverImage ?: illusts.firstOrNull()?.url)?.let { manga.thumbnailUrl = it }
-            }
-            is PixivTarget.Illustration -> {
-                val illust = getIllustCached(target.illustId)!!
-
-                illust.title?.let { manga.title = it }
-
-                illust.author_details?.user_name?.let {
-                    manga.artist = it
-                    manga.author = it
-                }
-
-                illust.comment?.let { manga.description = it }
-                illust.tags?.let { manga.genre = it.joinToString() }
-                illust.url?.let { manga.thumbnailUrl = it }
-            }
-        }
-
-        return manga
-    }
-
-    private suspend fun getChapterList(target: PixivTarget): List<SChapter> {
-        val illusts = when (target) {
-            is PixivTarget.User -> getUserIdIllusts(target.userId, type = null)
-            is PixivTarget.Series -> getSeriesIllustsCached(target.seriesId)!!
-            is PixivTarget.Illustration -> listOf(getIllustCached(target.illustId)!!)
-        }
-
-        return illusts.mapIndexed { i, illust ->
+    override fun chapterListParse(response: Response): List<SChapter> {
+        val body = response.asJson()["body"]!!.jsonObject
+        val id = body["id"]!!.jsonPrimitive.content
+        val date = body["uploadDate"]?.jsonPrimitive?.contentOrNull
+        return listOf(
             SChapter.create().apply {
-                setUrlWithoutDomain("/artworks/${illust.id!!}")
-                name = illust.title ?: "(null)"
-                dateUpload = (illust.upload_timestamp ?: 0) * 1000
-                chapterNumber = (illusts.size - i).toFloat()
-            }
+                url = id
+                name = "Obra"
+                date_upload = date?.let { dateFormat.parse(it)?.time } ?: 0L
+            },
+        )
+    }
+
+    // ---------- Páginas ----------
+    override fun pageListRequest(chapter: SChapter): Request =
+        GET("$baseUrl/ajax/illust/${chapter.url}/pages", headers)
+
+    override fun pageListParse(response: Response): List<Page> {
+        val pages = response.asJson()["body"]!!.jsonArray
+        return pages.mapIndexed { i, el ->
+            val urls = el.jsonObject["urls"]!!.jsonObject
+            Page(i, imageUrl = urls["original"]!!.jsonPrimitive.content)
         }
     }
 
-    override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val illustId = chapter.url.substringAfterLast('/')
+    override fun imageUrlParse(response: Response): String =
+        throw UnsupportedOperationException()
 
-        return apiUrl("/ajax/illust/$illustId/pages")
-            .executeApi<List<PixivIllustPage>>().getOrThrow()
-            .mapIndexed { i, page ->
-                val imageUrl = getImageUrl(page.urls!!)
-                Page(i, chapter.url, imageUrl)
-            }
-    }
-
-    private fun getImageUrl(urls: PixivIllustPageUrls): String {
-        val quality = preferences.getString(PREF_IMAGE_QUALITY, "original")!!
-
-        val sizeOrder = listOf("thumb_mini", "small", "regular", "original")
-        val startIndex = sizeOrder.indexOf(quality).takeIf { it >= 0 } ?: sizeOrder.lastIndex
-
-        return sizeOrder.drop(startIndex).firstNotNullOf { size ->
-            when (size) {
-                "thumb_mini" -> urls.thumb_mini
-                "small" -> urls.small
-                "regular" -> urls.regular
-                "original" -> urls.original
-                else -> null
-            }
-        }
-    }
-
+    // ---------- Ajustes ----------
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        ListPreference(screen.context).apply {
-            key = PREF_IMAGE_QUALITY
-            title = "Image quality"
-            entries = arrayOf("Thumb Mini", "Small", "Regular", "Original")
-            entryValues = arrayOf("thumb_mini", "small", "regular", "original")
-            setDefaultValue("original")
-            summary = "%s"
+        EditTextPreference(screen.context).apply {
+            key = PREF_SESSION
+            title = "Cookie de sesión (PHPSESSID)"
+            summary = "Necesaria para contenido R-18 y favoritos privados. Se guarda solo en tu dispositivo."
+            dialogTitle = "PHPSESSID"
+            setDefaultValue("")
+        }.also(screen::addPreference)
+
+        SwitchPreferenceCompat(screen.context).apply {
+            key = PREF_R18_RANKING
+            title = "Ranking R-18"
+            summary = "Usa el ranking diario R-18 en Populares (requiere sesión)."
+            setDefaultValue(false)
         }.also(screen::addPreference)
     }
 
     companion object {
-        private const val PREF_IMAGE_QUALITY = "pref_image_quality"
-
-        // constants for fetchWithAdaptiveWindow
-        private const val TARGET_RESULTS = 50
-        private const val RESULTS_PER_PAGE = 36
-        private const val MAX_WINDOW_SIZE = 1000 // roughly 25 pages
+        private const val PREF_SESSION = "pixiv_session"
+        private const val PREF_R18_RANKING = "pixiv_r18_ranking"
+        private const val BOOKMARK_PAGE = 48
+        private val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.ROOT)
     }
 }
